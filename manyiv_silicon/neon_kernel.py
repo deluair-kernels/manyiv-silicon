@@ -66,6 +66,10 @@ def write_core_binary_input(
     if y_arr.shape[0] != n or x_arr.shape[0] != n:
         raise ValueError(f"Dimension mismatch: y={y_arr.shape}, x={x_arr.shape}, Z={z_arr.shape}")
 
+    if n < 3 or not 0 < k < n or not np.isfinite(fuller_c) or fuller_c < 0:
+        raise ValueError("Require N >= 3, 0 < K < N and finite nonnegative Fuller adjustment")
+    if not all(np.isfinite(v).all() for v in (x_arr,y_arr,z_arr)):
+        raise ValueError("Non-finite core data")
     n_pad = ((n + 7) // 8) * 8
     hdr = struct.pack("<QQQQdQQQ", MAGIC_CORE, n, k, n_pad, float(fuller_c), 0, 0, 0)
     yp = np.zeros(n_pad, dtype="<f8")
@@ -122,6 +126,9 @@ def run_neon_kernel(
     binary_path: str | Path | None = None,
 ) -> NeonKernelResult:
     """Execute the standalone Apple Silicon ARM64+NEON Mach-O kernel on (y, x, Z)."""
+    z = np.asarray(z, dtype=np.float64)
+    if z.ndim!=2 or not z.size or not np.isfinite(z).all() or np.linalg.cond(z)>1e5:
+        raise ValueError("Raw NEON requires a well-conditioned full-rank instrument matrix")
     bin_path = ensure_neon_binary(binary_path)
     with tempfile.TemporaryDirectory() as td:
         in_p = os.path.join(td, "in.bin")

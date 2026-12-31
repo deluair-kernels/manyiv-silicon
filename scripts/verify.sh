@@ -17,7 +17,21 @@ fi
 if [ -x "$HOME/dotfiles/bin/gh-actions-cost-guard" ]; then
     "$HOME/dotfiles/bin/gh-actions-cost-guard" "$ROOT_DIR"
 fi
-echo "PASS: Zero hosted CI workflows."
+if git ls-files | grep -E '(^|/)([.]status|[.]prompt[.]txt|[.]runner[.]sh|[.]run[.]log|[.]events[.]jsonl|[.]last[.]md|.*[.]DONE|.*[.]log|.*[.]dta|target/.*|__pycache__/.*)$'; then
+    echo "FAIL: tracked runner or build artifacts"
+    exit 1
+fi
+for name in .status .prompt.txt .runner.sh .run.log .events.jsonl .last.md run.DONE target/check __pycache__/check run.log input.dta; do
+    git check-ignore -q --no-index "$name"
+done
+"$PYTHON" - <<'CHECK'
+import hashlib, pathlib
+manifest = pathlib.Path("data/MANIFEST.md").read_text()
+for path in pathlib.Path("data").glob("*.csv*"):
+    if path.stat().st_size > 3_000_000 or f"| {path.name} | `{hashlib.sha256(path.read_bytes()).hexdigest()}` |" not in manifest:
+        raise SystemExit(f"Check size and digest of {path}")
+CHECK
+echo "PASS: No hosted CI, no tracked runner debris, manifest matches data."
 
 echo "=== [2/6] Portable Rust Crate Release Build & Unit Tests ==="
 cargo test --release
@@ -38,7 +52,8 @@ echo "=== [5/6] Pytest Full Parity, HDFE, Monte Carlo & Edge-Case Suite ==="
 echo "PASS: All pytest suites passed."
 
 echo "=== [6/6] Regenerate Real Same-Host 7+ Run Median Benchmarks (benchmarks/results.json) ==="
-"$PYTHON" benchmarks/run_benchmarks.py
+BENCH_PYTHON="${BENCH_PYTHON:-/tmp/sota-venv/bin/python}"
+"$BENCH_PYTHON" benchmarks/run_benchmarks.py
 echo "PASS: benchmarks/results.json regenerated and verified."
 
 echo "=== ALL LOCAL CI GATES PASSED ==="

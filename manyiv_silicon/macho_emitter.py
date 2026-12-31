@@ -27,7 +27,7 @@ from manyiv_silicon.aarch64_asm import AArch64Asm
 
 MAGIC_CORE = 0x4D414E5949563031  # "MANYIV01"
 OUT_BYTES = 200  # 1 x u64 (elapsed_ns) + 24 x f64 scalars
-TILE_SIZE = 1024  # 8 KB per FP64 column -> 100% L1D resident on Apple M4 (128 KB L1D)
+TILE_SIZE = 1024  # 8 KiB per FP64 column
 
 # Workspace scratchpad offsets (relative to x27 = ws_base)
 S_Y_PTR = 0
@@ -140,9 +140,28 @@ def _emit_full_kernel() -> bytes:
     a.mov_imm64(16, 3)  # SYS_read
     a.svc(0x80)
 
+    a.b_cond("cs", "bad_header")
+    a.cmp_imm(0, 64)
+    a.b_cond("ne", "bad_header")
+    a.ldr_x(1, 31, 0)
+    a.mov_imm64(2, MAGIC_CORE)
+    a.cmp_reg(1, 2)
+    a.b_cond("ne", "bad_header")
     a.ldr_x(23, 31, 8)   # N
     a.ldr_x(24, 31, 16)  # K
     a.ldr_x(25, 31, 24)  # N_pad (multiple of 8)
+    a.cbz(24, "bad_header")
+    a.cmp_reg(23, 24)
+    a.b_cond("le", "bad_header")
+    a.add_imm(1, 23, 7)
+    a.lsr_imm(1, 1, 3)
+    a.lsl_imm(1, 1, 3)
+    a.cmp_reg(1, 25)
+    a.b_cond("eq", "header_ok")
+    a.label("bad_header")
+    a.mov_imm64(0, 4)
+    a.b("epilogue")
+    a.label("header_ok")
     a.ldr_d(8, 31, 32)   # fuller_c
     a.lsl_imm(26, 25, 3)  # col_bytes = N_pad * 8
 
@@ -507,6 +526,31 @@ def _emit_full_kernel() -> bytes:
     a.mul(2, 21, 26)
     a.add_reg(1, 19, 2)
     a.ldr_x(2, 27, S_TILE_LEN)
+    # Fuse adjacent triangular terms. Each destination cache line is read and
+    # written once per pair, with the original accumulation order.
+    a.cmp_reg(21, 20)
+    a.b_cond("eq", "u_tail")
+    a.add_imm(3, 3, 1)
+    a.ldr_d_idx(1, 22, 3)
+    a.dup_2d(16, 0)
+    a.dup_2d(17, 1)
+    a.add_reg(5, 1, 26)
+    a.lsr_imm(3, 2, 3)
+    a.label("u_pair")
+    a.mov_reg(4, 0)
+    a.ld1_2d_4_post(0, 0)
+    a.ld1_2d_4_post(4, 1)
+    a.ld1_2d_4_post(18, 5)
+    for lane in range(4):
+        a.fmla_2d(lane, 4 + lane, 16)
+    for lane in range(4):
+        a.fmla_2d(lane, 18 + lane, 17)
+    a.st1_2d_4_post(0, 4)
+    a.sub_imm(3, 3, 1)
+    a.cbnz(3, "u_pair")
+    a.add_imm(21, 21, 2)
+    a.b("u_p_loop")
+    a.label("u_tail")
     a.bl("axpy_neon")
     a.add_imm(21, 21, 1)
     a.b("u_p_loop")
@@ -1032,6 +1076,15 @@ def _emit_full_kernel() -> bytes:
     a.mrs_cntvct(0)
     a.ldr_x(1, 27, S_T0)
     a.sub_reg(0, 0, 1)
+    # Convert ticks using the user-visible counter frequency, which can
+    # differ from the Darwin timebase. FCVTZS x0,d0 truncates to nanoseconds.
+    a.ldr_x(1, 27, S_FREQ)
+    a.scvtf_d_x(0, 0)
+    a.scvtf_d_x(1, 1)
+    a.mov_f64_const(2, 2, 1e9)
+    a.fdiv_d(2, 2, 1)
+    a.fmul_d(0, 0, 2)
+    a.emit(0x9E780000)
     a.str_x(0, 27, S_OUT_BUF)
 
     a.ldr_x(0, 27, S_OUT_BUF + 208)
@@ -1049,6 +1102,13 @@ def _emit_full_kernel() -> bytes:
     a.mov_imm64(2, OUT_BYTES)
     a.mov_imm64(16, 4)
     a.svc(0x80)
+    a.b_cond("cs", "write_error")
+    a.cmp_imm(0, OUT_BYTES)
+    a.b_cond("eq", "write_ok")
+    a.label("write_error")
+    a.mov_imm64(0, 7)
+    a.b("epilogue")
+    a.label("write_ok")
 
     a.mov_reg(0, 19)
     a.mov_imm64(16, 6)
@@ -1087,12 +1147,11 @@ def _emit_full_kernel() -> bytes:
     a.eor_16b(0, 0, 0); a.eor_16b(1, 1, 1); a.eor_16b(2, 2, 2); a.eor_16b(3, 3, 3)
     a.lsr_imm(3, 2, 3)
     a.label("dot_neon_loop")
-    a.cbz(3, "dot_neon_done")
     a.ld1_2d_4_post(4, 0)
     a.ld1_2d_4_post(16, 1)
     a.fmla_2d(0, 4, 16); a.fmla_2d(1, 5, 17); a.fmla_2d(2, 6, 18); a.fmla_2d(3, 7, 19)
     a.sub_imm(3, 3, 1)
-    a.b("dot_neon_loop")
+    a.cbnz(3, "dot_neon_loop")
     a.label("dot_neon_done")
     a.fadd_2d(0, 0, 1); a.fadd_2d(2, 2, 3); a.fadd_2d(0, 0, 2); a.faddp_d(0, 0)
     a.ret()
@@ -1107,7 +1166,6 @@ def _emit_full_kernel() -> bytes:
         a.eor_16b(r, r, r)
     a.lsr_imm(6, 5, 2)  # len / 4
     a.label("dot4_loop")
-    a.cbz(6, "dot4_done")
     a.ldr_q(16, 0, 0); a.ldr_q(17, 0, 16); a.add_imm(0, 0, 32)
     a.ldr_q(18, 1, 0); a.ldr_q(19, 1, 16); a.add_imm(1, 1, 32)
     a.fmla_2d(0, 16, 18); a.fmla_2d(1, 17, 19)
@@ -1118,7 +1176,7 @@ def _emit_full_kernel() -> bytes:
     a.ldr_q(24, 4, 0); a.ldr_q(25, 4, 16); a.add_imm(4, 4, 32)
     a.fmla_2d(6, 16, 24); a.fmla_2d(7, 17, 25)
     a.sub_imm(6, 6, 1)
-    a.b("dot4_loop")
+    a.cbnz(6, "dot4_loop")
     a.label("dot4_done")
     a.fadd_2d(0, 0, 1); a.faddp_d(0, 0)
     a.fadd_2d(2, 2, 3); a.faddp_d(1, 2)
@@ -1136,7 +1194,6 @@ def _emit_full_kernel() -> bytes:
         a.eor_16b(r, r, r)
     a.lsr_imm(6, 5, 2)  # len / 4
     a.label("d2x3_loop")
-    a.cbz(6, "d2x3_done")
     # Load s0 (v16, v17), s1 (v18, v19)
     a.ldr_q(16, 0, 0); a.ldr_q(17, 0, 16); a.add_imm(0, 0, 32)
     a.ldr_q(18, 1, 0); a.ldr_q(19, 1, 16); a.add_imm(1, 1, 32)
@@ -1153,7 +1210,7 @@ def _emit_full_kernel() -> bytes:
     a.fmla_2d(2, 16, 20); a.fmla_2d(24, 17, 21)
     a.fmla_2d(5, 18, 20); a.fmla_2d(27, 19, 21)
     a.sub_imm(6, 6, 1)
-    a.b("d2x3_loop")
+    a.cbnz(6, "d2x3_loop")
     a.label("d2x3_done")
     for idx in range(6):
         a.fadd_2d(idx, idx, 22 + idx)
@@ -1168,7 +1225,6 @@ def _emit_full_kernel() -> bytes:
         a.eor_16b(r, r, r)
     a.lsr_imm(5, 4, 2)
     a.label("d1x3_loop")
-    a.cbz(5, "d1x3_done")
     a.ldr_q(16, 0, 0); a.ldr_q(17, 0, 16); a.add_imm(0, 0, 32)
     a.ldr_q(18, 1, 0); a.ldr_q(19, 1, 16); a.add_imm(1, 1, 32)
     a.fmla_2d(0, 16, 18); a.fmla_2d(1, 17, 19)
@@ -1177,7 +1233,7 @@ def _emit_full_kernel() -> bytes:
     a.ldr_q(22, 3, 0); a.ldr_q(23, 3, 16); a.add_imm(3, 3, 32)
     a.fmla_2d(4, 16, 22); a.fmla_2d(5, 17, 23)
     a.sub_imm(5, 5, 1)
-    a.b("d1x3_loop")
+    a.cbnz(5, "d1x3_loop")
     a.label("d1x3_done")
     a.fadd_2d(0, 0, 1); a.faddp_d(0, 0)
     a.fadd_2d(2, 2, 3); a.faddp_d(1, 2)
@@ -1191,14 +1247,13 @@ def _emit_full_kernel() -> bytes:
     a.dup_2d(16, 0)
     a.lsr_imm(3, 2, 3)
     a.label("axpy_neon_loop")
-    a.cbz(3, "axpy_neon_done")
     a.mov_reg(4, 0)
     a.ld1_2d_4_post(0, 0)
     a.ld1_2d_4_post(4, 1)
     a.fmla_2d(0, 4, 16); a.fmla_2d(1, 5, 16); a.fmla_2d(2, 6, 16); a.fmla_2d(3, 7, 16)
     a.st1_2d_4_post(0, 4)
     a.sub_imm(3, 3, 1)
-    a.b("axpy_neon_loop")
+    a.cbnz(3, "axpy_neon_loop")
     a.label("axpy_neon_done")
     a.ret()
 

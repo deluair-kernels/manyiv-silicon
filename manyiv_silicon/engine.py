@@ -19,13 +19,13 @@ import os
 import struct
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from scipy import linalg as sla
-from scipy import stats
+from scipy import sparse, stats
 
 from manyiv_silicon.neon_kernel import run_neon_kernel
 
@@ -129,11 +129,12 @@ class ManyIvFit:
     lasso_iv: LassoIvSummary | None
     ridge_iv: RidgeIvSummary | None
     backend: str
+    variance_mode: str = "factorized"
 
 
 def _make_est(name: str, beta: float, se: float, se_ehw: float, aux_alpha: float | None = None) -> EstimatorSummary:
     t_stat = beta / se if np.isfinite(se) and se > 0 else float("nan")
-    p_val = float(2.0 * (1.0 - stats.norm.cdf(abs(t_stat)))) if np.isfinite(t_stat) else float("nan")
+    p_val = float(2.0 * (stats.norm.sf(abs(t_stat)))) if np.isfinite(t_stat) else float("nan")
     z95 = 1.959963984540054
     return EstimatorSummary(
         name=name,
@@ -162,13 +163,14 @@ def _orthonormal_basis(z: np.ndarray, rank_tol: float = 1e-10) -> np.ndarray:
         if np.min(diag_l) > 0.0 and (np.max(diag_l) / np.min(diag_l)) < 1e6:
             # Solve L * U^T = Z^T  =>  U = (L^{-1} Z^T)^T
             u_t = sla.solve_triangular(l_mat, z.T, lower=True, check_finite=False)
-            return np.ascontiguousarray(u_t.T)
+            if np.max(np.abs(u_t @ u_t.T - np.eye(k))) < 1e-10:
+                return np.ascontiguousarray(u_t.T)
     except sla.LinAlgError:
         pass
     # Rank-revealing QR fallback
     q, r, _ = sla.qr(z, mode="economic", pivoting=True, check_finite=False)
     diag_r = np.abs(np.diag(r))
-    rank = int(np.sum(diag_r > rank_tol * max(float(diag_r[0]), 1.0)))
+    rank = int(np.sum(diag_r > rank_tol * float(diag_r[0])))
     return np.ascontiguousarray(q[:, :rank])
 
 
@@ -208,6 +210,7 @@ def absorb_hdfe_numpy(
             out.append(v - (sums / c0)[g0])
         return out, n_levels[0], 1.0 / c0[g0]
 
+    leverage = None
     # Exact 2-way connected-components DoF
     if n_dims == 2:
         l1, l2 = n_levels
@@ -226,6 +229,24 @@ def absorb_hdfe_numpy(
                 parent[ra] = rb
         comps = sum(1 for node in range(l1 + l2) if find(node) == node)
         dof = (l1 + l2) - comps
+        # Drop one level per connected component. Solve only for distinct
+        # observed pairs, in blocks, without forming D (D'D)^-1 D'.
+        rows = np.arange(n)
+        d = sparse.csr_matrix(
+            (np.ones(2 * n), (np.tile(rows, 2), np.r_[g0, l1 + g1])),
+            shape=(n, total_levels),
+        )
+        d = d[:, np.array(parent) != np.arange(total_levels)]
+        solve = sparse.linalg.splu((d.T @ d).tocsc()).solve
+        _, idx, back = np.unique(g0 * l2 + g1, return_index=True, return_inverse=True)
+        h = np.empty(len(idx))
+        for start in range(0, len(idx), 64):
+            batch = d[idx[start : start + 64]]
+            sol = solve(batch.T.toarray())
+            h[start : start + 64] = np.asarray(
+                batch.multiply(sol.T).sum(axis=1)
+            ).ravel()
+        leverage = h[back]
     else:
         dof = total_levels - (n_dims - 1)
 
@@ -272,8 +293,10 @@ def absorb_hdfe_numpy(
             rz_new = float(np.dot(r, z_pre))
             p = z_pre + (rz_new / max(rz_old, 1e-300)) * p
             rz_old = rz_new
+        if np.linalg.norm(r) > target:
+            raise ValueError("FE absorption did not converge")
         out.append(v - apply_d(alpha))
-    return out, dof, None
+    return out, dof, leverage
 
 
 def invert_quartic_ar_set(
@@ -283,6 +306,8 @@ def invert_quartic_ar_set(
     one_sided: bool = True,
 ) -> ArSetSummary:
     """Exact degree-4 polynomial inversion of Mikusheva-Sun (2022) Jackknife AR test."""
+    if not 0 < alpha < 0.5:
+        raise ValueError("alpha must be between 0 and 0.5")
     z = float(stats.norm.ppf(1.0 - alpha if one_sided else 1.0 - 0.5 * alpha))
     z2 = z * z
     q0, q1, q2 = q_coeffs
@@ -303,7 +328,7 @@ def invert_quartic_ar_set(
         if scale == 0.0:
             return []
         idx = 0
-        while idx < len(p) - 1 and abs(p[idx]) <= 1e-13 * scale:
+        while idx < len(p) - 1 and p[idx] == 0:
             idx += 1
         p_trim = p[idx:]
         if len(p_trim) <= 1:
@@ -314,13 +339,13 @@ def invert_quartic_ar_set(
     bpts = sorted(real_roots(poly_hi) + real_roots(phi_hi))
     dedup: list[float] = []
     for r in bpts:
-        if not dedup or abs(r - dedup[-1]) > 1e-7 * (1.0 + abs(r) + abs(dedup[-1])):
+        if not dedup or abs(r - dedup[-1]) > 1e-12 * (abs(r) + abs(dedup[-1])):
             dedup.append(r)
 
     def accepts(b: float) -> bool:
         q = q0 + b * (q1 + b * q2)
         phi = c0 + b * (c1 + b * (c2 + b * (c3 + b * c4)))
-        if phi <= 1e-30:
+        if phi <= 0.0:
             return False
         ar = q / np.sqrt(phi)
         return (ar <= z + 1e-12) if one_sided else (abs(ar) <= z + 1e-12)
@@ -340,11 +365,16 @@ def invert_quartic_ar_set(
             l_val, r = dedup[seg - 1], dedup[seg]
             lo, hi, probe = l_val, r, 0.5 * (l_val + r)
         if accepts(probe):
-            if intervals and abs(intervals[-1][1] - lo) < 1e-7 * (1.0 + abs(lo)):
+            if intervals and intervals[-1][1] == lo and accepts(lo):
                 intervals[-1] = (intervals[-1][0], hi)
             else:
                 intervals.append((lo, hi))
 
+    # A repeated critical root may be accepted only at the tangency.
+    for r in dedup:
+        if accepts(r) and not any(lo <= r <= hi for lo, hi in intervals):
+            intervals.append((r, r))
+    intervals.sort()
     if not intervals:
         topo = "empty"
     elif len(intervals) == 1 and np.isinf(intervals[0][0]) and np.isinf(intervals[0][1]):
@@ -582,6 +612,26 @@ def ridge_jackknife_iv_numpy(
     )
 
 
+def _pairwise_moments(u, h, weights):
+    """Exact off-diagonal MS weights with a bounded lower-triangular sweep."""
+    if np.any(1 - h <= LEV_EPS):
+        raise ValueError("Exact cross-fit requires leverage strictly below one")
+    total = np.zeros((3, 3))
+    block = min(512, (len(h) + 1) // 2)
+    for i in range(0, len(h), block):
+        a = slice(i, i + block)
+        for j in range(0, i + 1, block):
+            b = slice(j, j + block)
+            p2 = np.square(u[a] @ u[b].T)
+            denom = (1 - h[a, None]) * (1 - h[None, b]) + p2
+            p2 /= denom
+            if i == j:
+                np.fill_diagonal(p2, 0)
+            part = weights[a].T @ (p2 @ weights[b])
+            total += part if i == j else part + part.T
+    return total
+
+
 def fit_manyiv(
     y: np.ndarray,
     x: np.ndarray,
@@ -592,6 +642,7 @@ def fit_manyiv(
     alpha: float = 0.05,
     include_lasso_ridge: bool = True,
     backend: str = "numpy",
+    variance_mode: str = "factorized",
 ) -> ManyIvFit:
     """Fit full Many-Weak-IV suite (OLS, 2SLS, JIVE1/2, IJIVE, UJIVE, HLIM, HFUL, F_JK, AR_JK, Lasso-IV, Ridge-IV).
 
@@ -601,9 +652,22 @@ def fit_manyiv(
         - "numpy": pure NumPy/SciPy zero-(N x N) reference implementation.
         - "neon": dispatches the core partialled-out kernel to the standalone Apple Silicon
           ARM64+NEON Mach-O executable (`manyiv_neon_kernel`).
-        - "rust": dispatches the full pipeline (including sparse HDFE + Lasso/Ridge) to
+        - "rust": dispatches the full pipeline (up to two FE dimensions) to
           the compiled zero-dependency Rust binary (`manyiv-cli`).
+    variance_mode : {"factorized", "exact"}
+        The exact NumPy mode retains the pair-specific denominator.
     """
+    if backend not in {"numpy", "rust", "neon"} or variance_mode not in {
+        "factorized",
+        "exact",
+    }:
+        raise ValueError("Unknown backend or variance mode")
+    if variance_mode == "exact" and backend != "numpy":
+        raise ValueError("Exact pairwise variance requires backend=numpy")
+    if not (0 < alpha < 0.5 and np.isfinite(fuller_c) and fuller_c >= 0):
+        raise ValueError(
+            "Require 0 < alpha < 0.5 and finite nonnegative Fuller adjustment"
+        )
     y_raw = np.asarray(y, dtype=np.float64).ravel()
     x_raw = np.asarray(x, dtype=np.float64).ravel()
     z_raw = np.asarray(z, dtype=np.float64)
@@ -611,12 +675,42 @@ def fit_manyiv(
         z_raw = z_raw[:, None]
     n, k = z_raw.shape
     w_raw = None if w is None else np.asarray(w, dtype=np.float64)
+    if w_raw is not None and w_raw.ndim not in (1, 2):
+        raise ValueError("Controls must be a vector or matrix")
     if w_raw is not None and w_raw.ndim == 1:
         w_raw = w_raw[:, None]
-    fe_list = [] if fe_groups is None else [np.asarray(g, dtype=np.int64).ravel() for g in fe_groups]
+    fe_list = []
+    for group in [] if fe_groups is None else fe_groups:
+        g = np.asarray(group)
+        if g.ndim != 1 or (g.dtype.kind in "fc" and not np.isfinite(g).all()):
+            raise ValueError("Require complete one-dimensional FE labels")
+        fe_list.append(np.unique(g, return_inverse=True)[1])
 
+    arrays = [y_raw, x_raw, z_raw, *fe_list] + ([] if w_raw is None else [w_raw])
+    if any(len(v) != n or not np.isfinite(v).all() for v in arrays):
+        raise ValueError("Require finite inputs with identical row counts")
+    if not 0 < k < n or n < 3 or (w_raw is not None and w_raw.shape[1] >= n):
+        raise ValueError(
+            "Require N >= 3 and 0 < K < N. For wide designs use bcch_lasso_iv_numpy directly"
+        )
+    if len(fe_list) > 2:
+        raise ValueError("Full jackknife fit supports at most two FE dimensions")
     if backend == "rust":
-        return _fit_via_rust_cli(y_raw, x_raw, z_raw, w_raw, fe_list, fuller_c=fuller_c, alpha=alpha)
+        try:
+            fit = _fit_via_rust_cli(
+                y_raw, x_raw, z_raw, w_raw, fe_list, fuller_c=fuller_c, alpha=alpha
+            )
+        except subprocess.CalledProcessError as exc:
+            raise ValueError("Rust fit failed. Check rank and FE convergence") from exc
+        if (
+            fit.k_eff == 0
+            or n <= fit.absorbed_dof + fit.k_eff
+            or not np.isfinite([fit.tsls.beta, fit.hlim.beta]).all()
+        ):
+            raise ValueError("Degenerate first stage or saturated design")
+        return (
+            fit if include_lasso_ridge else replace(fit, lasso_iv=None, ridge_iv=None)
+        )
 
     # Step 1: Sparse HDFE absorption + dense control partialling out
     cols = [y_raw, x_raw] + [z_raw[:, j] for j in range(k)]
@@ -631,6 +725,9 @@ def fit_manyiv(
 
     if w_raw is not None and w_raw.shape[1] > 0:
         w_tilde = np.column_stack(absorbed[2 + k :])
+        w_tilde[
+            :, np.linalg.norm(w_tilde, axis=0) <= 1e-12 * np.linalg.norm(w_raw, axis=0)
+        ] = 0
         qw = _orthonormal_basis(w_tilde)
         dof += qw.shape[1]
         py_w = qw @ (qw.T @ y_tilde)
@@ -643,18 +740,38 @@ def fit_manyiv(
         if p_w_diag is not None:
             p_w_diag = p_w_diag + np.sum(qw * qw, axis=1)
 
-    if backend == "neon" and w_raw is None and not fe_list:
+    # Drop projection roundoff on fully absorbed columns before rank detection.
+    if dof:
+        z_tilde[
+            :, np.linalg.norm(z_tilde, axis=0) <= 1e-12 * np.linalg.norm(z_raw, axis=0)
+        ] = 0
+    u = _orthonormal_basis(z_tilde)
+    k_eff = u.shape[1]
+    if not k_eff or k_eff + dof >= n:
+        raise ValueError("No excluded variation or saturated first stage")
+    if np.linalg.norm(u.T @ x_tilde) <= 1e-13 * np.linalg.norm(x_raw):
+        raise ValueError("No identified first stage")
+    if np.linalg.matrix_rank(np.column_stack([y_tilde, x_tilde])) < 2:
+        raise ValueError("Collinear outcome and treatment after absorption")
+    if (
+        backend == "neon"
+        and w_raw is None
+        and not fe_list
+        and k_eff == k
+        and np.max(np.sum(u * u, axis=1)) < 1 - LEV_EPS
+        and np.linalg.cond(z_tilde) < 1e5
+    ):
         nk = run_neon_kernel(y_tilde, x_tilde, z_tilde, fuller_c=fuller_c)
-        u = _orthonormal_basis(z_tilde)
-        k_eff = u.shape[1]
         p_diag = np.sum(u * u, axis=1)
         px = u @ (u.T @ x_tilde)
         se_ols = float(np.sqrt(np.sum((x_tilde * (y_tilde - nk.ols * x_tilde)) ** 2)) / abs(np.dot(x_tilde, x_tilde)))
         se_tsls = float(np.sqrt(np.sum((px * (y_tilde - nk.tsls * x_tilde)) ** 2)) / abs(np.dot(px, x_tilde)))
+        se_ols *= np.sqrt(n/(n-1))
+        se_tsls *= np.sqrt(n/(n-1))
         m_ok = (1.0 - p_diag) > LEV_EPS
         x_j1 = np.where(m_ok, (px - p_diag * x_tilde) / np.where(m_ok, 1.0 - p_diag, 1.0), 0.0)
-        se_j1, se_j1_ehw = _cshnw_se(u, p_diag, y_tilde, x_tilde, nk.jive1, float(np.dot(x_j1, x_tilde)))
-        se_j2, se_j2_ehw = _cshnw_se(u, p_diag, y_tilde, x_tilde, nk.jive2, nk.q_xx)
+        se_j1, _ = _cshnw_se(u, p_diag, y_tilde, x_tilde, nk.jive1, float(np.dot(x_j1, x_tilde)))
+        se_j2, _ = _cshnw_se(u, p_diag, y_tilde, x_tilde, nk.jive2, nk.q_xx)
         f_classic = float(np.dot(px, x_tilde) / k_eff) / max(float(np.dot(x_tilde, x_tilde) - np.dot(px, x_tilde)) / max(n - k_eff, 1), 1e-30)
         fjk = FjkSummary(
             f_jk=nk.f_jk,
@@ -672,7 +789,15 @@ def fit_manyiv(
         )
         lasso_res = bcch_lasso_iv_numpy(y_tilde, x_tilde, z_tilde) if include_lasso_ridge else None
         ridge_res = ridge_jackknife_iv_numpy(y_tilde, x_tilde, z_tilde) if include_lasso_ridge else None
+        se_j1_ehw = np.linalg.norm(x_j1*(y_tilde-nk.jive1*x_tilde))/abs(x_j1@x_tilde)
+        se_j2_ehw = np.linalg.norm((px-p_diag*x_tilde)*(y_tilde-nk.jive2*x_tilde))/abs(nk.q_xx)
         j1_est = _make_est("JIVE1", nk.jive1, se_j1, se_j1_ehw)
+        # UJIVE instruments y as well as x, so the asymmetric LOO operator
+        # must act on y before the outer product with x.
+        y_loo = (u@(u.T@y_tilde)-p_diag*y_tilde)/(1-p_diag)
+        b_u = (x_tilde@y_loo)/(x_j1@x_tilde)
+        se_u,_ = _cshnw_se(u,p_diag,y_tilde,x_tilde,b_u,x_j1@x_tilde)
+        ehw_u = np.linalg.norm(x_j1*(y_tilde-b_u*x_tilde))/abs(x_j1@x_tilde)
         return ManyIvFit(
             n=n,
             k_eff=k_eff,
@@ -684,7 +809,7 @@ def fit_manyiv(
             jive1=j1_est,
             jive2=_make_est("JIVE2", nk.jive2, se_j2, se_j2_ehw),
             ijive=_make_est("IJIVE", nk.jive1, se_j1, se_j1_ehw),
-            ujive=_make_est("UJIVE", nk.jive1, se_j1, se_j1_ehw),
+            ujive=_make_est("UJIVE", b_u, se_u, ehw_u),
             hlim=_make_est("HLIM", nk.hlim, nk.se_hlim, nk.se_hlim, nk.alpha_hlim),
             hful=_make_est("HFUL", nk.hful, nk.se_hful, nk.se_hful, nk.alpha_hful),
             f_jk=fjk,
@@ -695,8 +820,6 @@ def fit_manyiv(
         )
 
     # Pure NumPy/SciPy zero-(N x N) reference path
-    u = _orthonormal_basis(z_tilde)
-    k_eff = u.shape[1]
     cy = u.T @ y_tilde
     cx = u.T @ x_tilde
     p_diag = np.sum(u * u, axis=1)
@@ -768,13 +891,10 @@ def fit_manyiv(
         se_u, _ = _cshnw_se(u, p_diag, y_tilde, x_tilde, b_u, den_u)
         ujive = _make_est("UJIVE", b_u, se_u, se_u_ehw)
     else:
-        ujive = _make_est("UJIVE", ijive.beta, ijive.se, ijive.se_ehw)
+        raise ValueError("UJIVE requires control leverages")
 
     # HLIM & HFUL (CSHNW 2012)
-    a_q = yy * xx - xy * xy
-    b_q = -(yy * q_xx + xx * q_yy - 2.0 * xy * q_xy)
-    c_q = q_yy * q_xx - q_xy * q_xy
-    alpha_tilde = float((-b_q - np.sqrt(max(b_q * b_q - 4.0 * a_q * c_q, 0.0))) / (2.0 * a_q))
+    alpha_tilde = float(sla.eigvalsh([[q_yy,q_xy],[q_xy,q_xx]],[[yy,xy],[xy,xx]])[0])
 
     h_hlim = q_xx - alpha_tilde * xx
     b_hlim = (q_xy - alpha_tilde * xy) / h_hlim
@@ -796,17 +916,24 @@ def fit_manyiv(
     w1 = (y_tilde * mx + x_tilde * my) * inv_m
     w2 = x_tilde * mx * inv_m
 
-    a0 = u.T @ (w0[:, None] * u)
-    a1 = u.T @ (w1[:, None] * u)
-    a2 = u.T @ (w2[:, None] * u)
-    p2 = p_diag * p_diag
+    if variance_mode == "exact":
+        weights = np.column_stack([y_tilde*my,y_tilde*mx+x_tilde*my,x_tilde*mx])
+        moments = _pairwise_moments(u,p_diag,weights)
+        s00,s01,s02 = moments[0]
+        s11,s12 = moments[1,1:]
+        s22 = moments[2,2]
+    else:
+        a0 = u.T @ (w0[:, None] * u)
+        a1 = u.T @ (w1[:, None] * u)
+        a2 = u.T @ (w2[:, None] * u)
+        p2 = p_diag * p_diag
 
-    s00 = float(np.sum(a0 * a0) - np.sum(p2 * w0 * w0))
-    s01 = float(np.sum(a0 * a1) - np.sum(p2 * w0 * w1))
-    s11 = float(np.sum(a1 * a1) - np.sum(p2 * w1 * w1))
-    s02 = float(np.sum(a0 * a2) - np.sum(p2 * w0 * w2))
-    s12 = float(np.sum(a1 * a2) - np.sum(p2 * w1 * w2))
-    s22 = float(np.sum(a2 * a2) - np.sum(p2 * w2 * w2))
+        s00 = float(np.sum(a0 * a0) - np.sum(p2 * w0 * w0))
+        s01 = float(np.sum(a0 * a1) - np.sum(p2 * w0 * w1))
+        s11 = float(np.sum(a1 * a1) - np.sum(p2 * w1 * w1))
+        s02 = float(np.sum(a0 * a2) - np.sum(p2 * w0 * w2))
+        s12 = float(np.sum(a1 * a2) - np.sum(p2 * w1 * w2))
+        s22 = float(np.sum(a2 * a2) - np.sum(p2 * w2 * w2))
 
     scale = 2.0 / k_eff
     phi_coeffs = (
@@ -859,6 +986,7 @@ def fit_manyiv(
         lasso_iv=lasso_res,
         ridge_iv=ridge_res,
         backend="numpy",
+        variance_mode=variance_mode,
     )
 
 
@@ -923,7 +1051,7 @@ def _fit_via_rust_cli(
         k_eff=int(d["k_eff"]),
         absorbed_dof=int(d["absorbed_dof"]),
         max_leverage=_parse_json_float(d["max_leverage"]),
-        n_singleton_leverage=0,
+        n_singleton_leverage=int(d["n_singleton_leverage"]),
         ols=est("ols", "OLS"),
         tsls=est("tsls", "2SLS"),
         jive1=est("jive1", "JIVE1"),
@@ -961,24 +1089,24 @@ def _fit_via_rust_cli(
         lasso_iv=LassoIvSummary(
             beta_post_lasso=_parse_json_float(las_d["beta_post_lasso"]),
             se_post_lasso=_parse_json_float(las_d["se_post_lasso"]),
-            p_value_post_lasso=float("nan"),
+            p_value_post_lasso=_parse_json_float(las_d["p_value_post_lasso"]),
             beta_lasso=_parse_json_float(las_d["beta_lasso"]),
             se_lasso=_parse_json_float(las_d["se_lasso"]),
-            p_value_lasso=float("nan"),
+            p_value_lasso=_parse_json_float(las_d["p_value_lasso"]),
             selected_indices=[int(i) for i in las_d["selected_indices"]],
             lambda_=_parse_json_float(las_d["lambda"]),
-            bcch_iters=0,
+            bcch_iters=int(las_d["bcch_iters"]),
             f_selected=_parse_json_float(las_d["f_selected"]),
-            pi_lasso=np.array([], dtype=np.float64),
+            pi_lasso=np.asarray(las_d["pi_lasso"],dtype=np.float64),
         ),
         ridge_iv=RidgeIvSummary(
             beta_ridge_jk=_parse_json_float(rid_d["beta_ridge_jk"]),
             se_ridge_jk=_parse_json_float(rid_d["se_ridge_jk"]),
-            p_value_ridge_jk=float("nan"),
+            p_value_ridge_jk=_parse_json_float(rid_d["p_value_ridge_jk"]),
             beta_ridge_plugin=_parse_json_float(rid_d["beta_ridge_plugin"]),
             lambda_opt=_parse_json_float(rid_d["lambda_opt"]),
             effective_df=_parse_json_float(rid_d["effective_df"]),
-            min_loo_press=float("nan"),
+            min_loo_press=_parse_json_float(rid_d["min_loo_press"]),
         ),
         backend="rust",
     )

@@ -16,6 +16,7 @@ from manyiv_silicon.engine import (
     invert_quartic_ar_set,
     ridge_jackknife_iv_numpy,
 )
+from manyiv_silicon.empirical import fit_file, iv_inference
 from manyiv_silicon.macho_emitter import emit_macho_executable
 from manyiv_silicon.neon_kernel import (
     NeonKernelResult,
@@ -38,6 +39,8 @@ __all__ = [
     "emit_macho_executable",
     "ensure_neon_binary",
     "fit_manyiv",
+    "fit_file",
+    "iv_inference",
     "inspect_macho_binary",
     "invert_quartic_ar_set",
     "ridge_jackknife_iv_numpy",

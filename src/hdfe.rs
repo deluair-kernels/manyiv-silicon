@@ -41,6 +41,7 @@ pub struct HdfeIndexer {
     pub counts: Vec<f64>,
     /// Effective absorbed degrees of freedom (exact for 1-way and 2-way via connected components).
     pub absorbed_dof: usize,
+    components: Vec<usize>,
 }
 
 impl HdfeIndexer {
@@ -56,6 +57,7 @@ impl HdfeIndexer {
                 total_levels: 0,
                 counts: vec![],
                 absorbed_dof: 0,
+                components: vec![],
             };
         }
         let n = raw_fe_groups[0].len();
@@ -94,6 +96,7 @@ impl HdfeIndexer {
             groups.push(reidx);
         }
 
+        let mut components = Vec::new();
         let absorbed_dof = if n_dims == 1 {
             n_levels[0]
         } else if n_dims == 2 {
@@ -124,6 +127,7 @@ impl HdfeIndexer {
                     comps += 1;
                 }
             }
+            components = parent;
             total.saturating_sub(comps)
         } else {
             // Upper-bound DoF for M >= 3: sum(L_d) - (M - 1)
@@ -139,6 +143,7 @@ impl HdfeIndexer {
             total_levels: offset,
             counts,
             absorbed_dof,
+            components,
         }
     }
 
@@ -208,9 +213,57 @@ impl HdfeIndexer {
         let mut rhs = vec![0.0; m];
         self.apply_dt(v, &mut rhs);
 
+        let (mut fitted, iters) = self.solve_fitted(rhs, cfg);
+        for (f, &value) in fitted.iter_mut().zip(v) {
+            *f = value - *f;
+        }
+        (fitted, iters)
+    }
+
+    // For D = [A, B], split the projector into P_A and P_(M_A B).
+    // One contrast solve per non-reference level of the smaller dimension
+    // yields the dual columns of M_A B, including disconnected panels.
+    fn two_way_leverage(&self, cfg: &HdfeConfig) -> Option<Vec<f64>> {
+        let b = usize::from(self.n_levels[1] <= self.n_levels[0]);
+        let a = 1 - b;
+        let ga = &self.groups[a];
+        let gb = &self.groups[b];
+        let mut h: Vec<_> = ga
+            .iter()
+            .map(|&i| self.counts[self.offsets[a] + i].recip())
+            .collect();
+        let mut refs = HashMap::new();
+        let mut share = vec![0.0; self.n_levels[a]];
+        for j in 0..self.n_levels[b] {
+            let node = self.offsets[b] + j;
+            let root = *refs.entry(self.components[node]).or_insert(node);
+            if node == root {
+                continue;
+            }
+            let mut rhs = vec![0.0; self.total_levels];
+            rhs[node] = 1.0;
+            rhs[root] = -1.0;
+            let (dual, _) = self.solve_fitted(rhs, cfg);
+            share.fill(0.0);
+            for i in 0..self.n {
+                if gb[i] == j {
+                    share[ga[i]] += 1.0;
+                }
+            }
+            for i in 0..self.n {
+                let mean = share[ga[i]] / self.counts[self.offsets[a] + ga[i]];
+                let indicator = if gb[i] == j { 1.0 } else { 0.0 };
+                h[i] += (indicator - mean) * dual[i];
+            }
+        }
+        Some(h)
+    }
+
+    fn solve_fitted(&self, rhs: Vec<f64>, cfg: &HdfeConfig) -> (Vec<f64>, usize) {
+        let m = self.total_levels;
         let rhs_norm = dot(&rhs, &rhs).sqrt();
         if rhs_norm <= 1e-15 {
-            return (v.to_vec(), 0);
+            return (vec![0.0; self.n], 0);
         }
 
         let inv_diag: Vec<f64> = self
@@ -262,13 +315,10 @@ impl HdfeIndexer {
             rz_old = rz_new;
         }
 
+        assert!(dot(&r, &r).sqrt() <= target, "FE solver failed to converge");
         let mut fitted = vec![0.0; self.n];
         self.apply_d(&alpha, &mut fitted);
-        let mut resid = vec![0.0; self.n];
-        for i in 0..self.n {
-            resid[i] = v[i] - fitted[i];
-        }
-        (resid, iters)
+        (fitted, iters)
     }
 }
 
@@ -279,7 +329,7 @@ pub struct HdfeResult {
     pub z_tilde: ColMat,
     pub absorbed_dof: usize,
     pub max_cg_iters: usize,
-    /// Leverage diagonals P_{W,ii} when exact (dense W and/or 1-way FE).
+    /// Leverage diagonals P_{W,ii} when exact (dense W and up to two FE dimensions).
     pub p_w_diag: Option<Vec<f64>>,
     /// Fitted values P_W y and P_W x (available when controls/FE present).
     pub p_w_y: Vec<f64>,
@@ -320,7 +370,9 @@ pub fn absorb_hdfe(
     for k in 0..z.ncols {
         let (col_res, ik) = idx.absorb_vec(z.col(k), cfg);
         max_it = max_it.max(ik);
-        z_tilde.col_mut(k).copy_from_slice(&col_res);
+        if dot(&col_res, &col_res) > 1e-24 * dot(z.col(k), z.col(k)) {
+            z_tilde.col_mut(k).copy_from_slice(&col_res);
+        }
     }
 
     let mut p_w_y = vec![0.0; n];
@@ -336,14 +388,18 @@ pub fn absorb_hdfe(
         z_tilde,
         absorbed_dof: idx.absorbed_dof,
         max_cg_iters: max_it,
-        p_w_diag: idx.one_way_leverage(),
+        p_w_diag: if idx.n_dims == 2 {
+            idx.two_way_leverage(cfg)
+        } else {
+            idx.one_way_leverage()
+        },
         p_w_y,
         p_w_x,
     }
 }
 
 /// Partial out both sparse HDFE and optional dense exogenous controls W from (y, x, Z).
-/// Also computes exact P_{W+F, ii} whenever FE is empty or 1-way (orthogonal decomposition).
+/// Also computes exact P_{W+F, ii} whenever FE has at most two dimensions (orthogonal decomposition).
 pub fn partial_out_controls(
     y: &[f64],
     x: &[f64],
@@ -372,7 +428,9 @@ pub fn partial_out_controls(
         for j in 0..w_mat.ncols {
             let (col_res, it) = idx.absorb_vec(w_mat.col(j), cfg);
             res.max_cg_iters = res.max_cg_iters.max(it);
-            wt.col_mut(j).copy_from_slice(&col_res);
+            if dot(&col_res, &col_res) > 1e-24 * dot(w_mat.col(j), w_mat.col(j)) {
+                wt.col_mut(j).copy_from_slice(&col_res);
+            }
         }
         wt
     };
@@ -404,7 +462,11 @@ pub fn partial_out_controls(
         res.p_w_x[i] += px_w[i];
     }
     for k in 0..res.z_tilde.ncols {
-        let _ = project_out(res.z_tilde.col_mut(k));
+        let residual = res.z_tilde.col_mut(k);
+        project_out(residual);
+        if dot(residual, residual) <= 1e-24 * dot(z.col(k), z.col(k)) {
+            residual.fill(0.0);
+        }
     }
 
     // Update exact P_{W+F, ii} = P_{F, ii} + ||Q_W[i, :]||^2

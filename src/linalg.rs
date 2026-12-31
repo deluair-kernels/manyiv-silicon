@@ -259,7 +259,7 @@ pub fn orthonormal_basis(z: &ColMat, rank_tol: f64) -> ColMat {
     if let Some(l) = cholesky_lower(&g, k) {
         let min_l = (0..k).map(|j| l[j * k + j]).fold(f64::INFINITY, f64::min);
         let max_l = (0..k).map(|j| l[j * k + j]).fold(0.0_f64, f64::max);
-        // Condition number of Z is <= max_l / min_l; if well-conditioned (< 1e6), Cholesky is accurate to ~1e-11
+        // Diagonal spread is only a screen. Check orthogonality before accepting.
         if min_l > 0.0 && (max_l / min_l) < 1e6 {
             let linv = invert_lower_triangular(&l, k);
             let mut u = ColMat::zeros(n, k);
@@ -275,32 +275,43 @@ pub fn orthonormal_basis(z: &ColMat, rank_tol: f64) -> ColMat {
                     }
                 }
             }
-            return u;
+            let check = gram_matrix(&u);
+            if check.iter().enumerate().all(|(i, &v)| {
+                let target = if i % (k + 1) == 0 { 1.0 } else { 0.0 };
+                (v - target).abs() < 1e-10
+            }) {
+                return u;
+            }
         }
     }
 
     // Rank-revealing Modified Gram-Schmidt with double re-orthogonalization
-    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(k);
-    let abs_tol = rank_tol * max_diag.sqrt();
-    for j in 0..k {
-        let mut v = z.col(j).to_vec();
-        // Two passes of MGS for numerical orthogonality (< 1e-15)
-        for _ in 0..2 {
-            for q in &cols {
-                let proj = dot(q, &v);
+    let mut remaining: Vec<_> = (0..k).map(|j| z.col(j).to_vec()).collect();
+    let mut cols = Vec::with_capacity(k);
+    while !remaining.is_empty() && cols.len() < n {
+        let (pivot, norm_sq) = remaining
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, dot(v, v)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        if norm_sq <= rank_tol * rank_tol * max_diag {
+            break;
+        }
+        let mut q = remaining.swap_remove(pivot);
+        let inv = norm_sq.sqrt().recip();
+        for value in &mut q {
+            *value *= inv;
+        }
+        for v in &mut remaining {
+            for _ in 0..2 {
+                let proj = dot(&q, v);
                 for i in 0..n {
                     v[i] -= proj * q[i];
                 }
             }
         }
-        let norm = dot(&v, &v).sqrt();
-        if norm > abs_tol {
-            let inv = 1.0 / norm;
-            for x in &mut v {
-                *x *= inv;
-            }
-            cols.push(v);
-        }
+        cols.push(q);
     }
     let r = cols.len();
     let mut data = Vec::with_capacity(n * r);
@@ -420,11 +431,15 @@ pub fn min_generalized_eigenvalue_2x2(
     let a = h0_00 * h0_11 - h0_01 * h0_01;
     let b = -(h0_00 * h1_11 + h0_11 * h1_00 - 2.0 * h0_01 * h1_01);
     let c = h1_00 * h1_11 - h1_01 * h1_01;
-    if a <= 1e-30 {
-        return 0.0;
+    if a <= f64::EPSILON * h0_00 * h0_11 {
+        return f64::NAN;
     }
     let disc = (b * b - 4.0 * a * c).max(0.0).sqrt();
-    (-b - disc) / (2.0 * a)
+    if b < 0.0 {
+        2.0 * c / (disc - b)
+    } else {
+        (-b - disc) / (2.0 * a)
+    }
 }
 
 /// Standard normal CDF Phi(z) accurate to ~1e-15 (via rational Chebyshev approximation of erfc).
@@ -554,132 +569,80 @@ pub fn normal_quantile(p: f64) -> f64 {
     x
 }
 
-/// Find all distinct real roots of polynomial c[0] + c[1]*x + c[2]*x^2 + c[3]*x^3 + c[4]*x^4 = 0
-/// using Durand-Kerner complex root finding + real-axis Newton polishing.
+/// Distinct real roots in increasing order, coefficients in ascending powers.
+/// Critical points partition the real axis into monotone intervals. Keep
+/// nonzero leading terms even when the outcome unit makes them look small.
 pub fn poly_real_roots(coeffs: &[f64]) -> Vec<f64> {
-    // Strip leading near-zero terms
-    let scale = coeffs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    if scale == 0.0 {
+    let Some(deg) = coeffs.iter().rposition(|&c| c != 0.0) else {
         return vec![];
-    }
-    let mut deg = coeffs.len() - 1;
-    while deg > 0 && coeffs[deg].abs() <= 1e-13 * scale {
-        deg -= 1;
-    }
+    };
     if deg == 0 {
         return vec![];
     }
     if deg == 1 {
         return vec![-coeffs[0] / coeffs[1]];
     }
-    if deg == 2 {
-        let a = coeffs[2];
-        let b = coeffs[1];
-        let c = coeffs[0];
-        let d = b * b - 4.0 * a * c;
-        if d < -1e-12 * (b * b + (a * c).abs()) {
-            return vec![];
-        }
-        let sd = d.max(0.0).sqrt();
-        let mut r = vec![(-b - sd) / (2.0 * a), (-b + sd) / (2.0 * a)];
-        r.sort_by(|x, y| x.total_cmp(y));
-        r.dedup_by(|a, b| (*a - *b).abs() < 1e-10 * (1.0 + a.abs() + b.abs()));
-        return r;
+    let c = &coeffs[..=deg];
+    let derivative: Vec<_> = (1..=deg).map(|i| i as f64 * c[i]).collect();
+    // Fujiwara's bound scales with the units of the unknown.
+    let radius = 2.0
+        * (0..deg)
+            .map(|i| ((c[i].abs().ln() - c[deg].abs().ln()) / (deg - i) as f64).exp())
+            .fold(0.0_f64, f64::max);
+    if radius == 0.0 {
+        return vec![0.0];
     }
-
-    // Normalize monic polynomial p(z) = z^deg + a_{deg-1} z^{deg-1} + ... + a_0
-    let lead = coeffs[deg];
-    let a: Vec<f64> = (0..=deg).map(|i| coeffs[i] / lead).collect();
-
-    // Cauchy radius bound for initial seeds on a tilted circle (avoids symmetry locks)
-    let radius = 1.0 + a[..deg].iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let mut roots: Vec<(f64, f64)> = (0..deg)
-        .map(|k| {
-            let theta = 2.0 * std::f64::consts::PI * (k as f64) / (deg as f64) + 0.371234;
-            (radius * theta.cos(), radius * theta.sin())
-        })
-        .collect();
-
-    let eval_c = |zr: f64, zi: f64| -> (f64, f64) {
-        let mut pr = a[deg];
-        let mut pi = 0.0;
-        for j in (0..deg).rev() {
-            let nr = pr * zr - pi * zi + a[j];
-            let ni = pr * zi + pi * zr;
-            pr = nr;
-            pi = ni;
+    let eval = |x: f64| {
+        let mut y = c[deg];
+        let mut scale = y.abs();
+        for &a in c[..deg].iter().rev() {
+            y = y.mul_add(x, a);
+            scale = scale.mul_add(x.abs(), a.abs());
         }
-        (pr, pi)
+        (y, scale)
     };
-
-    for _ in 0..400 {
-        let mut max_step = 0.0_f64;
-        for i in 0..deg {
-            let (zr, zi) = roots[i];
-            let (pr, pi) = eval_c(zr, zi);
-            let mut dr = 1.0;
-            let mut di = 0.0;
-            for j in 0..deg {
-                if i != j {
-                    let xr = zr - roots[j].0;
-                    let xi = zi - roots[j].1;
-                    let nr = dr * xr - di * xi;
-                    let ni = dr * xi + di * xr;
-                    dr = nr;
-                    di = ni;
+    let mut points = vec![-radius];
+    points.extend(
+        poly_real_roots(&derivative)
+            .into_iter()
+            .filter(|x| x.abs() < radius),
+    );
+    points.push(radius);
+    let mut roots = vec![];
+    let mut previous = None;
+    for &right in &points {
+        let (value, scale) = eval(right);
+        let zero = value.abs() <= 32.0 * f64::EPSILON * scale;
+        if zero {
+            roots.push(right);
+        } else if let Some((mut lo, negative)) = previous {
+            if negative != value.is_sign_negative() {
+                let mut hi = right;
+                for _ in 0..256 {
+                    let mid = 0.5 * lo + 0.5 * hi;
+                    if mid == lo || mid == hi {
+                        break;
+                    }
+                    let f = eval(mid).0;
+                    if f == 0.0 {
+                        lo = mid;
+                        hi = mid;
+                        break;
+                    }
+                    if f.is_sign_negative() == negative {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
                 }
-            }
-            let denom = dr * dr + di * di;
-            if denom > 1e-300 {
-                let sr = (pr * dr + pi * di) / denom;
-                let si = (pi * dr - pr * di) / denom;
-                roots[i].0 -= sr;
-                roots[i].1 -= si;
-                let step = (sr * sr + si * si).sqrt();
-                if step > max_step {
-                    max_step = step;
-                }
+                roots.push(0.5 * lo + 0.5 * hi);
             }
         }
-        if max_step < 1e-13 {
-            break;
-        }
+        previous = if zero {
+            None
+        } else {
+            Some((right, value.is_sign_negative()))
+        };
     }
-
-    let mut real_roots = Vec::new();
-    for (zr, zi) in roots {
-        if zi.abs() < 1e-5 * (1.0 + zr.abs()) {
-            // Polish real root with Newton-Raphson on real polynomial
-            let mut x = zr;
-            for _ in 0..25 {
-                let mut f = a[deg];
-                let mut df = 0.0;
-                for j in (0..deg).rev() {
-                    df = df * x + f;
-                    f = f * x + a[j];
-                }
-                if df.abs() < 1e-18 {
-                    break;
-                }
-                let dx = f / df;
-                x -= dx;
-                if dx.abs() < 1e-14 * (1.0 + x.abs()) {
-                    break;
-                }
-            }
-            // Verify residual is actually near zero (reject complex conjugate pairs with small Im)
-            let mut f = a[deg];
-            let mut f_abs = a[deg].abs();
-            for j in (0..deg).rev() {
-                f = f * x + a[j];
-                f_abs = f_abs * x.abs() + a[j].abs();
-            }
-            if f.abs() <= 1e-7 * f_abs.max(1.0) {
-                real_roots.push(x);
-            }
-        }
-    }
-    real_roots.sort_by(|x, y| x.total_cmp(y));
-    real_roots.dedup_by(|x, y| (*x - *y).abs() < 1e-7 * (1.0 + x.abs() + y.abs()));
-    real_roots
+    roots
 }

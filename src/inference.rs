@@ -167,12 +167,12 @@ fn invert_quartic_set(
     let mut phi_roots = poly_real_roots(&phi_coeffs);
     breakpoints.append(&mut phi_roots);
     breakpoints.sort_by(|a, b| a.total_cmp(b));
-    breakpoints.dedup_by(|a, b| (*a - *b).abs() < 1e-8 * (1.0 + a.abs() + b.abs()));
+    breakpoints.dedup_by(|a, b| (*a - *b).abs() < 1e-12 * (a.abs() + b.abs()).max(f64::MIN_POSITIVE));
 
     let eval_accept = |b: f64| -> bool {
         let q = q0 + b * (q1 + b * q2);
         let phi = c0 + b * (c1 + b * (c2 + b * (c3 + b * c4)));
-        if phi <= 1e-30 {
+        if phi <= 0.0 {
             return false;
         }
         let ar = q / phi.sqrt();
@@ -205,7 +205,7 @@ fn invert_quartic_set(
 
         if eval_accept(probe) {
             if let Some(last) = intervals.last_mut() {
-                if (last.high - low).abs() < 1e-7 * (1.0 + low.abs()) {
+                if last.high == low && eval_accept(low) {
                     last.high = high;
                     continue;
                 }
@@ -214,6 +214,12 @@ fn invert_quartic_set(
         }
     }
 
+    for &r in &breakpoints {
+        if eval_accept(r) && !intervals.iter().any(|iv| iv.low <= r && r <= iv.high) {
+            intervals.push(ArInterval { low: r, high: r });
+        }
+    }
+    intervals.sort_by(|a,b| a.low.total_cmp(&b.low));
     let topology = if intervals.is_empty() {
         ArTopology::Empty
     } else if intervals.len() == 1
@@ -321,7 +327,7 @@ pub fn jackknife_ar_inversion(
         let phi = phi_coeffs[0]
             + b * (phi_coeffs[1]
                 + b * (phi_coeffs[2] + b * (phi_coeffs[3] + b * phi_coeffs[4])));
-        if phi > 1e-30 {
+        if phi > 0.0 {
             q / phi.sqrt()
         } else {
             f64::INFINITY

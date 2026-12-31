@@ -34,6 +34,7 @@ static inline uint64_t now_ns(void) {
 
 static double dot_vec(const double *a, const double *b, size_t n) {
     double s = 0.0;
+#pragma clang loop vectorize(enable) interleave_count(4)
     for (size_t i = 0; i < n; i++) {
         s += a[i] * b[i];
     }
@@ -88,6 +89,7 @@ static double compute_cshnw_se(
         for (size_t s = r; s < k; s++) {
             const double *us = u + s * n_pad;
             double acc = 0.0;
+#pragma clang loop vectorize(enable) interleave_count(4)
             for (size_t i = 0; i < n_pad; i++) {
                 acc += ur[i] * us[i] * w_cross[i];
             }
@@ -265,6 +267,7 @@ int main(int argc, char **argv) {
         for (size_t s = r; s < k; s++) {
             const double *us = u + s * n_pad;
             double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+#pragma clang loop vectorize(enable) interleave_count(4)
             for (size_t i = 0; i < n_pad; i++) {
                 double p = ur[i] * us[i];
                 t0 += p * w0[i];

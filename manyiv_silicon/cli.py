@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 
+from manyiv_silicon.empirical import METHODS, fit_file
 from manyiv_silicon.engine import fit_manyiv
 from manyiv_silicon.neon_kernel import ensure_neon_binary, inspect_macho_binary
 
@@ -25,13 +26,40 @@ def main(argv: list[str] | None = None) -> int:
     p_ins = sub.add_parser("inspect", help="Inspect emitted Mach-O binary signature & NEON instructions")
     p_ins.add_argument("--bin", dest="bin_path", default=None)
 
-    p_demo = sub.add_parser("demo", help="Run synthetic heteroskedastic many-IV demonstration")
+    p_demo = sub.add_parser(
+        "demo", help="Run synthetic heteroskedastic many-IV demonstration"
+    )
     p_demo.add_argument("-n", type=int, default=5000)
     p_demo.add_argument("-k", type=int, default=40)
     p_demo.add_argument("--backend", choices=["numpy", "neon", "rust"], default="neon")
     p_demo.add_argument("--seed", type=int, default=2026)
 
+    fit = sub.add_parser("fit", help="Estimate from CSV or JSON records")
+    fit.add_argument("path")
+    fit.add_argument("--y", required=True)
+    fit.add_argument("--x", required=True)
+    fit.add_argument("--z", nargs="+", required=True)
+    fit.add_argument("--controls", nargs="+", default=[])
+    fit.add_argument("--no-intercept", action="store_false", dest="intercept")
+    fit.add_argument("--cluster")
+    fit.add_argument("--method", choices=METHODS, default="HC1")
+    fit.add_argument("--lags", type=int, default=0)
+    fit.add_argument("--draws", type=int, default=999)
+    fit.add_argument("--seed", type=int, default=0)
+    fit.add_argument("--backend", choices=["numpy", "neon", "rust"], default="numpy")
+    fit.add_argument(
+        "--variance-mode", choices=["factorized", "exact"], default="factorized"
+    )
+
     args = parser.parse_args(argv)
+    if args.cmd == "fit":
+        options = vars(args).copy()
+        del options["cmd"]
+        try:
+            print(json.dumps(fit_file(**options), indent=2, allow_nan=False))
+        except (ValueError, OSError, ZeroDivisionError, np.linalg.LinAlgError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.cmd == "emit":
         path = ensure_neon_binary(args.out, rebuild=True)
         print(f"Emitted signed ARM64+NEON Mach-O executable: {path}")

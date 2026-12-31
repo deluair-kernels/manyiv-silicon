@@ -81,7 +81,7 @@ fn run_bench_bin(in_path: &str, out_path: &str) {
     let ar = jackknife_ar_inversion(&core.basis, &core.y_tilde, &core.x_tilde, 0.05);
     let elapsed_ns = t0.elapsed().as_nanos() as u64;
 
-    // Emit exact 256-byte binary output matching NEON Mach-O kernel layout:
+    // Emit exact 200-byte binary output matching NEON Mach-O kernel layout:
     // 0: elapsed_ns (u64)
     // 1..25: 24 f64 scalars
     let vals: [f64; 24] = [
@@ -120,7 +120,7 @@ fn run_bench_bin(in_path: &str, out_path: &str) {
 
 fn fmt_f64(v: f64) -> String {
     if v.is_finite() {
-        format!("{:.15e}", v)
+        format!("{:.16e}", v)
     } else if v.is_infinite() {
         if v.is_sign_positive() {
             "\"Infinity\"".to_string()
@@ -226,6 +226,7 @@ fn run_full_json(in_path: &str) {
     println!("  \"k_eff\": {},", core.k_eff);
     println!("  \"absorbed_dof\": {},", core.absorbed_dof);
     println!("  \"elapsed_ns\": {},", elapsed_ns);
+    println!("  \"n_singleton_leverage\": {},", core.basis.n_singleton_leverage);
     println!("  \"max_leverage\": {},", fmt_f64(core.max_leverage));
     println!("  \"ols\": {{\"beta\": {}, \"se\": {}}},", fmt_f64(core.ols.beta), fmt_f64(core.ols.se));
     println!("  \"tsls\": {{\"beta\": {}, \"se\": {}}},", fmt_f64(core.tsls.beta), fmt_f64(core.tsls.se));
@@ -244,8 +245,8 @@ fn run_full_json(in_path: &str) {
     println!("    \"two_sided_topology\": \"{}\",", fmt_topo(ar.cs_two_sided.topology));
     println!("    \"two_sided_intervals\": [{}]", ivs_2s.join(", "));
     println!("  }},");
-    println!("  \"lasso_iv\": {{\"beta_post_lasso\": {}, \"se_post_lasso\": {}, \"beta_lasso\": {}, \"se_lasso\": {}, \"lambda\": {}, \"f_selected\": {}, \"selected_indices\": [{}]}},", fmt_f64(lasso.beta_post_lasso), fmt_f64(lasso.se_post_lasso), fmt_f64(lasso.beta_lasso), fmt_f64(lasso.se_lasso), fmt_f64(lasso.lambda), fmt_f64(lasso.f_selected), sel_str.join(", "));
-    println!("  \"ridge_iv\": {{\"beta_ridge_jk\": {}, \"se_ridge_jk\": {}, \"beta_ridge_plugin\": {}, \"lambda_opt\": {}, \"effective_df\": {}}}", fmt_f64(ridge.beta_ridge_jk), fmt_f64(ridge.se_ridge_jk), fmt_f64(ridge.beta_ridge_plugin), fmt_f64(ridge.lambda_opt), fmt_f64(ridge.effective_df));
+    println!("  \"lasso_iv\": {{\"bcch_iters\": {}, \"pi_lasso\": [{}], \"p_value_lasso\": {}, \"p_value_post_lasso\": {}, \"beta_post_lasso\": {}, \"se_post_lasso\": {}, \"beta_lasso\": {}, \"se_lasso\": {}, \"lambda\": {}, \"f_selected\": {}, \"selected_indices\": [{}]}},", lasso.bcch_iters, lasso.pi_lasso.iter().map(|&v| fmt_f64(v)).collect::<Vec<_>>().join(", "), fmt_f64(lasso.p_value_lasso), fmt_f64(lasso.p_value_post_lasso), fmt_f64(lasso.beta_post_lasso), fmt_f64(lasso.se_post_lasso), fmt_f64(lasso.beta_lasso), fmt_f64(lasso.se_lasso), fmt_f64(lasso.lambda), fmt_f64(lasso.f_selected), sel_str.join(", "));
+    println!("  \"ridge_iv\": {{\"min_loo_press\": {}, \"p_value_ridge_jk\": {}, \"beta_ridge_jk\": {}, \"se_ridge_jk\": {}, \"beta_ridge_plugin\": {}, \"lambda_opt\": {}, \"effective_df\": {}}}", fmt_f64(ridge.min_loo_press), fmt_f64(ridge.p_value_ridge_jk), fmt_f64(ridge.beta_ridge_jk), fmt_f64(ridge.se_ridge_jk), fmt_f64(ridge.beta_ridge_plugin), fmt_f64(ridge.lambda_opt), fmt_f64(ridge.effective_df));
     println!("}}");
 }
 

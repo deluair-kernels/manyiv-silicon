@@ -447,9 +447,7 @@ pub fn fit_ujive(
             }
         }
     } else {
-        // Fallback for M >= 2 multi-way FE where exact P_{F,ii} isn't closed-form:
-        // reduces to IJIVE on HDFE-absorbed data
-        return fit_ijive(basis, y_tilde, x_tilde);
+        return make_result("UJIVE", f64::NAN, f64::NAN, f64::NAN, None);
     }
 
     let beta = num / den;
