@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manyiv-silicon"
+version = "0.1.0"
+description = "Apple Silicon ARM64+NEON Mach-O kernel and portable Rust/Python engine for many-weak-instrument & heteroskedasticity-robust IV econometrics"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+]
+
+[project.scripts]
+manyiv-silicon = "manyiv_silicon.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["manyiv_silicon*"]
+
+[tool.pytest.ini_options]
+filterwarnings = [
+    "ignore:divide by zero encountered in matmul:RuntimeWarning",
+    "ignore:overflow encountered in matmul:RuntimeWarning",
+    "ignore:invalid value encountered in matmul:RuntimeWarning",
+]

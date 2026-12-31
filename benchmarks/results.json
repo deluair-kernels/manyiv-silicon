@@ -1,0 +1,188 @@
+{
+  "generated_utc": "2026-12-31T02:17:04.727809+00:00",
+  "host": {
+    "cpu": "Apple M4",
+    "os": "Darwin 25.6.0 (arm64)",
+    "python": "3.13.3",
+    "numpy": "2.2.6",
+    "scipy": "1.15.3",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "cargo": "cargo 1.101.0 (6b5fa4792 2026-12-16)"
+  },
+  "macho_binary": {
+    "binary_path": "/private/tmp/swarm-wt/fleet-wave14/manyiv-silicon/build/manyiv_neon_kernel",
+    "size_bytes": 34736,
+    "codesign_valid": true,
+    "dylibs": [
+      "/usr/lib/libSystem.B.dylib"
+    ],
+    "neon_instruction_counts": {
+      "fmla.2d": 59,
+      "fadd.2d": 16,
+      "fsub.2d": 7,
+      "fmul.2d": 27,
+      "fdiv.2d": 1,
+      "faddp.2d": 32,
+      "ld1.2d": 18,
+      "st1.2d": 8,
+      "dup.2d": 7,
+      "fcmgt.2d": 1
+    },
+    "has_hardware_timer": true
+  },
+  "core_benchmarks": [
+    {
+      "label": "medium_micro_N5k_K24",
+      "n": 5000,
+      "k": 24,
+      "runs": 9,
+      "dense_nxn_matrix_gb_avoided": 0.186,
+      "working_memory_mb": 1.373,
+      "median_ms": {
+        "arm64_neon_macho_kernel": 1.1617,
+        "arm64_neon_macho_e2e": 3.6622,
+        "clang_o3_c_kernel": 4.1315,
+        "rust_release_kernel": 6.0003,
+        "numpy_scipy": 2.4746
+      },
+      "speedup_neon_vs": {
+        "clang_o3_c": 3.557,
+        "rust_release": 5.165,
+        "numpy_scipy": 2.13
+      },
+      "parity_max_rel_err": {
+        "neon_vs_c": 2.056e-15,
+        "neon_vs_rust": 1.938e-15,
+        "neon_vs_numpy": 2.211e-15
+      },
+      "checksums_sha256_16": {
+        "neon": "3fc15d6d7b7f72da",
+        "c": "3fc15d6d7b7f72da",
+        "rust": "3fc15d6d7b7f72da",
+        "numpy": "3fc15d6d7b7f72da"
+      },
+      "sample_estimates": {
+        "ols": 2.291061,
+        "tsls": 1.753277,
+        "jive1": 1.727619,
+        "jive2": 1.727555,
+        "hlim": 1.731757,
+        "hful": 1.732843,
+        "se_hful": 0.043423,
+        "f_jk": 80.5376
+      }
+    },
+    {
+      "label": "judge_leniency_N25k_K32",
+      "n": 25000,
+      "k": 32,
+      "runs": 9,
+      "dense_nxn_matrix_gb_avoided": 4.657,
+      "working_memory_mb": 8.392,
+      "median_ms": {
+        "arm64_neon_macho_kernel": 9.7254,
+        "arm64_neon_macho_e2e": 13.0103,
+        "clang_o3_c_kernel": 36.2051,
+        "rust_release_kernel": 51.7255,
+        "numpy_scipy": 10.974
+      },
+      "speedup_neon_vs": {
+        "clang_o3_c": 3.723,
+        "rust_release": 5.319,
+        "numpy_scipy": 1.128
+      },
+      "parity_max_rel_err": {
+        "neon_vs_c": 1.259e-14,
+        "neon_vs_rust": 5.183e-15,
+        "neon_vs_numpy": 5.231e-15
+      },
+      "checksums_sha256_16": {
+        "neon": "f912a637e7771d35",
+        "c": "f912a637e7771d35",
+        "rust": "f912a637e7771d35",
+        "numpy": "f912a637e7771d35"
+      },
+      "sample_estimates": {
+        "ols": 2.292174,
+        "tsls": 1.763236,
+        "jive1": 1.756617,
+        "jive2": 1.756617,
+        "hlim": 1.7531,
+        "hful": 1.753308,
+        "se_hful": 0.01902,
+        "f_jk": 355.1161
+      }
+    },
+    {
+      "label": "large_shiftshare_N100k_K40",
+      "n": 100000,
+      "k": 40,
+      "runs": 9,
+      "dense_nxn_matrix_gb_avoided": 74.506,
+      "working_memory_mb": 39.673,
+      "median_ms": {
+        "arm64_neon_macho_kernel": 61.1278,
+        "arm64_neon_macho_e2e": 66.0954,
+        "clang_o3_c_kernel": 221.2312,
+        "rust_release_kernel": 323.7147,
+        "numpy_scipy": 70.3955
+      },
+      "speedup_neon_vs": {
+        "clang_o3_c": 3.619,
+        "rust_release": 5.296,
+        "numpy_scipy": 1.152
+      },
+      "parity_max_rel_err": {
+        "neon_vs_c": 9.12e-15,
+        "neon_vs_rust": 5.095e-15,
+        "neon_vs_numpy": 7.387e-15
+      },
+      "checksums_sha256_16": {
+        "neon": "3b33d5ec71618443",
+        "c": "3b33d5ec71618443",
+        "rust": "3b33d5ec71618443",
+        "numpy": "3b33d5ec71618443"
+      },
+      "sample_estimates": {
+        "ols": 2.288671,
+        "tsls": 1.745541,
+        "jive1": 1.743369,
+        "jive2": 1.743369,
+        "hlim": 1.743494,
+        "hful": 1.743548,
+        "se_hful": 0.009429,
+        "f_jk": 1239.1228
+      }
+    }
+  ],
+  "hdfe_full_suite_benchmark": {
+    "label": "2-way sparse HDFE (600 x 150 FE) + full suite (JIVE/HLIM/HFUL/F_JK/AR_JK/Lasso/Ridge)",
+    "n": 30000,
+    "k": 20,
+    "fe_levels": [
+      600,
+      150
+    ],
+    "absorbed_dof": 749,
+    "runs": 7,
+    "median_ms": {
+      "rust_release_e2e": 79.5799,
+      "numpy_scipy": 71.3705
+    },
+    "speedup_rust_vs_numpy": 0.897,
+    "parity_abs_err": {
+      "hful_beta": 3.775e-15,
+      "f_jk": 1.364e-12,
+      "post_lasso_beta": 6.661e-16
+    },
+    "estimates": {
+      "hful_beta": 1.500392,
+      "ijive_beta": 1.502314,
+      "f_jk": 722.7819,
+      "post_lasso_beta": 1.501442,
+      "lasso_selected_count": 4,
+      "ridge_jk_beta": 1.502315
+    }
+  }
+}

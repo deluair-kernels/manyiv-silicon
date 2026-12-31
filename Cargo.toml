@@ -1,0 +1,26 @@
+[package]
+name = "manyiv-silicon"
+version = "0.1.0"
+edition = "2021"
+authors = ["Md Deluair Hossen <deluair@users.noreply.github.com>"]
+description = "Many-weak-instrument & heteroskedasticity-robust IV econometrics (JIVE1/2, UJIVE, IJIVE, HLIM/HFUL, Mikusheva-Sun F_JK & exact Jackknife AR, BCCH Lasso/Ridge-IV) with sparse HDFE absorption and Apple Silicon ARM64+NEON kernel"
+license = "MIT"
+repository = "https://github.com/deluair/manyiv-silicon"
+keywords = ["econometrics", "iv", "jive", "ujive", "hful"]
+categories = ["science", "mathematics", "algorithms"]
+
+[lib]
+name = "manyiv_silicon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "manyiv-cli"
+path = "src/bin/manyiv_cli.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

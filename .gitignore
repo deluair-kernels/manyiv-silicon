@@ -1,0 +1,32 @@
+# Runner and swarm artifacts (NEVER commit)
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE
+
+# Build artifacts
+target/
+build/
+dist/
+*.egg-info/
+*.o
+*.so
+*.dylib
+*.a
+benchmarks/reference_c
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+
+# OS / editor
+.DS_Store
+*.swp
+*.tmp
